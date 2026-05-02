@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <title>Simulación de Incendios Forestales</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      background: #1a1a1a;
+      color: #eee;
+      font-family: monospace;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 20px;
+      gap: 16px;
+    }
+
+    h1 { font-size: 1.4rem; color: #f90; }
+
+    #controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      justify-content: center;
+      background: #2a2a2a;
+      padding: 14px;
+      border-radius: 10px;
+      width: 100%;
+      max-width: 700px;
+    }
+
+    #controls label { font-size: 0.8rem; color: #aaa; }
+
+    #controls input {
+      width: 70px;
+      padding: 4px 6px;
+      background: #111;
+      border: 1px solid #444;
+      color: #eee;
+      border-radius: 4px;
+      font-family: monospace;
+    }
+
+    .field { display: flex; flex-direction: column; gap: 4px; }
+
+    button {
+      padding: 8px 14px;
+      border: none;
+      border-radius: 6px;
+      cursor: pointer;
+      font-family: monospace;
+      font-size: 0.85rem;
+      font-weight: bold;
+    }
+
+    #btn-create  { background: #2a7; color: #fff; }
+    #btn-step    { background: #27a; color: #fff; }
+    #btn-auto    { background: #a72; color: #fff; }
+    #btn-stop    { background: #a33; color: #fff; display: none; }
+    #btn-weather { background: #555; color: #eee; }
+
+    #stats {
+      display: flex;
+      gap: 20px;
+      font-size: 0.85rem;
+      background: #2a2a2a;
+      padding: 10px 20px;
+      border-radius: 8px;
+    }
+
+    #stats span { color: #f90; font-weight: bold; }
+
+    canvas {
+      border: 2px solid #444;
+      border-radius: 6px;
+      image-rendering: pixelated;
+    }
+
+    #status {
+      font-size: 0.8rem;
+      color: #888;
+      height: 16px;
+    }
+  </style>
+</head>
+<body>
+
+<h1>🔥 Simulación de Incendios Forestales</h1>
+
+<div id="controls">
+  <div class="field">
+    <label>Tamaño (20-200)</label>
+    <input id="inp-size" type="number" value="50" min="20" max="200">
+  </div>
+  <div class="field">
+    <label>p (crecimiento)</label>
+    <input id="inp-p" type="number" value="0.05" step="0.001" min="0.001" max="1">
+  </div>
+  <div class="field">
+    <label>f (ignición)</label>
+    <input id="inp-f" type="number" value="0.001" step="0.0001" min="0.0001" max="1">
+  </div>
+  <div class="field">
+    <label>Pasos por tick</label>
+    <input id="inp-steps" type="number" value="1" min="1" max="100">
+  </div>
+  <div class="field">
+    <label>Ciudad clima</label>
+    <input id="inp-city" type="text" value="Madrid" style="width:90px">
+  </div>
+
+  <div style="display:flex; align-items:flex-end; gap:8px; flex-wrap:wrap;">
+    <button id="btn-create">Crear</button>
+    <button id="btn-step">Paso</button>
+    <button id="btn-auto">▶ Auto</button>
+    <button id="btn-stop">⏹ Stop</button>
+    <button id="btn-weather">🌤 Clima</button>
+  </div>
+</div>
+
+<div id="stats">
+  Paso: <span id="stat-steps">—</span>
+  &nbsp;|&nbsp;
+  Árboles: <span id="stat-density">—</span>
+  &nbsp;|&nbsp;
+  Vacías: <span id="stat-empty">—</span>
+  &nbsp;|&nbsp;
+  Fuego: <span id="stat-fire">—</span>
+</div>
+
+<canvas id="canvas" width="600" height="600"></canvas>
+<div id="status">Sin simulación activa.</div>
+
+<script>
+  const API = "/api";
+  let simId = null;
+  let autoInterval = null;
+
+  const canvas  = document.getElementById("canvas");
+  const ctx     = canvas.getContext("2d");
+
+  const COLORS = ["#111111", "#228B22", "#FF6600"];  // vacío, árbol, fuego
+
+  function setStatus(msg) {
+    document.getElementById("status").textContent = msg;
+  }
+
+  function updateStats(data) {
+    document.getElementById("stat-steps").textContent   = data.steps;
+    document.getElementById("stat-density").textContent = (data.tree_density * 100).toFixed(1) + "%";
+    const h = data.fire_histogram;
+    document.getElementById("stat-empty").textContent = h["0"] ?? 0;
+    document.getElementById("stat-fire").textContent  = h["2"] ?? 0;
+  }
+
+  function drawGrid(grid) {
+    const size = grid.length;
+    const cellSize = canvas.width / size;
+    for (let r = 0; r < size; r++) {
+      for (let c = 0; c < size; c++) {
+        ctx.fillStyle = COLORS[grid[r][c]];
+        ctx.fillRect(c * cellSize, r * cellSize, cellSize, cellSize);
+      }
+    }
+  }
+
+  // --- Crear simulación ---
+  document.getElementById("btn-create").addEventListener("click", async () => {
+    stopAuto();
+    const size = parseInt(document.getElementById("inp-size").value);
+    const p    = parseFloat(document.getElementById("inp-p").value);
+    const f    = parseFloat(document.getElementById("inp-f").value);
+
+    setStatus("Creando simulación...");
+    try {
+      const res = await fetch(`${API}/simulations/`, {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({ size, p, f }),
+      });
+      if (!res.ok) {
+        const err = await res.json();
+        setStatus("Error: " + JSON.stringify(err));
+        return;
+      }
+      const data = await res.json();
+      simId = data.id;
+      drawGrid(data.grid);
+      updateStats(data);
+      setStatus(`Simulación creada: ${simId}`);
+    } catch (e) {
+      setStatus("Error de red: " + e.message);
+    }
+  });
+
+  // --- Avanzar un paso ---
+  async function doStep() {
+    if (!simId) { setStatus("Crea una simulación primero."); return; }
+    const steps = parseInt(document.getElementById("inp-steps").value);
+    try {
+      const res = await fetch(`${API}/simulations/${simId}/step/`, {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({ steps }),
+      });
+      const data = await res.json();
+      drawGrid(data.grid);
+      updateStats(data);
+      setStatus(`Paso ${data.steps} completado.`);
+    } catch (e) {
+      setStatus("Error: " + e.message);
+    }
+  }
+
+  document.getElementById("btn-step").addEventListener("click", doStep);
+
+  // --- Modo automático ---
+  function stopAuto() {
+    if (autoInterval) {
+      clearInterval(autoInterval);
+      autoInterval = null;
+    }
+    document.getElementById("btn-auto").style.display = "inline-block";
+    document.getElementById("btn-stop").style.display = "none";
+  }
+
+  document.getElementById("btn-auto").addEventListener("click", () => {
+    if (!simId) { setStatus("Crea una simulación primero."); return; }
+    document.getElementById("btn-auto").style.display = "none";
+    document.getElementById("btn-stop").style.display = "inline-block";
+    autoInterval = setInterval(doStep, 200);
+    setStatus("Modo automático activo.");
+  });
+
+  document.getElementById("btn-stop").addEventListener("click", () => {
+    stopAuto();
+    setStatus("Modo automático detenido.");
+  });
+
+  // --- Obtener parámetros del clima ---
+  document.getElementById("btn-weather").addEventListener("click", async () => {
+    const city = document.getElementById("inp-city").value.trim();
+    if (!city) { setStatus("Escribe una ciudad."); return; }
+    setStatus("Consultando clima...");
+    try {
+      const res = await fetch(`${API}/weather/?city=${encodeURIComponent(city)}`);
+      const data = await res.json();
+      if (!res.ok) { setStatus("Error: " + data.error); return; }
+      document.getElementById("inp-p").value = data.p;
+      document.getElementById("inp-f").value = data.f;
+      setStatus(`Clima de ${data.city}: ${data.temperature}°C, humedad ${data.humidity}%, viento ${data.wind_speed} km/h → p=${data.p}, f=${data.f}`);
+    } catch (e) {
+      setStatus("Error de red: " + e.message);
+    }
+  });
+</script>
+
+</body>
+</html>
